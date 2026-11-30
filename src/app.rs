@@ -1,6 +1,7 @@
 //! Estado do editor, entrada de ponteiro/teclado e ações.
 
 use crate::binding::{self, Binding, Candidate};
+use crate::details;
 use crate::elbow;
 use crate::export::{self, ExportOpts};
 use crate::files;
@@ -309,6 +310,10 @@ pub struct App {
     saver: Option<Sender<SaveJob>>,
     /// Forma (e ponto de encaixe) onde a ponta da seta vai ligar, para destacar.
     pub bind_hint: Option<Candidate>,
+    /// Objeto cuja aba de detalhes está sob o ponteiro.
+    pub details_hover: Option<String>,
+    /// Pede o foco no campo Detalhes do painel no próximo quadro.
+    pub focus_details: bool,
     /// Pontos selecionados da linha/seta selecionada (Delete apaga só eles).
     pub point_sel: Option<(String, BTreeSet<usize>)>,
     /// Estado das setas ligadas já vistas (ver `binding::sync`).
@@ -687,6 +692,8 @@ impl App {
             autosave,
             saver: None,
             bind_hint: None,
+            details_hover: None,
+            focus_details: false,
             point_sel: None,
             bind_seen: HashMap::new(),
             synced: None,
@@ -3507,6 +3514,27 @@ impl App {
         if over && pressed && self.renaming.is_some() {
             self.finish_rename();
         }
+        // aba dos detalhes: ao passar o mouse mostra o texto; o clique
+        // seleciona o objeto e leva ao campo Detalhes do painel
+        self.details_hover = (over && matches!(self.drag, Drag::None))
+            .then(|| details::tab_at(&self.elements, &self.cam, pos))
+            .flatten()
+            .map(|i| self.elements[i].id.clone());
+        if over
+            && pressed
+            && !space
+            && self.tool == Tool::Select
+            && !self.view_mode
+            && self.editing.is_none()
+            && let Some(id) = self.details_hover.clone()
+            && !self.selected.contains(&id)
+            && !self.elements.iter().any(|e| e.id == id && e.locked)
+        {
+            self.point_sel = None;
+            self.selected = HashSet::from([id]);
+            self.focus_details = true;
+            return;
+        }
         if over && pressed {
             if self.editing.is_some() {
                 self.finish_editing();
@@ -3554,6 +3582,14 @@ impl App {
             _ if space => CursorIcon::Grab,
             (_, Tool::Laser) if over => CursorIcon::Crosshair,
             _ if self.view_mode => CursorIcon::Grab,
+            (Drag::None, Tool::Select)
+                if self
+                    .details_hover
+                    .as_ref()
+                    .is_some_and(|id| !self.selected.contains(id)) =>
+            {
+                CursorIcon::PointingHand
+            }
             (Drag::Move { .. }, _) => CursorIcon::Move,
             (_, Tool::Select) if over && self.frame_label_at(pos).is_some() => CursorIcon::Move,
             (_, Tool::Select) if over => match self.handle_at(pos) {
@@ -3574,6 +3610,24 @@ impl App {
         };
         if over || !matches!(self.drag, Drag::None) {
             ctx.set_cursor_icon(cursor);
+        }
+        if let Some(e) = self
+            .details_hover
+            .as_ref()
+            .and_then(|id| self.elements.iter().find(|e| &e.id == id))
+            && let Some(text) = details::get(e)
+            && !self.selected.contains(&e.id)
+        {
+            // logo abaixo da aba
+            let text = details::preview(text, 12);
+            egui::Tooltip::always_open(
+                ctx.clone(),
+                resp.layer_id,
+                resp.id,
+                details::tab_rect(e, &self.cam),
+            )
+            .width(300.0)
+            .show(|ui| ui.label(text));
         }
     }
 
@@ -4805,6 +4859,7 @@ impl App {
             self.cache.retain(|k, _| keep.contains(k));
         }
         self.paint_frames(&painter);
+        self.paint_details_tabs(&painter, rect);
 
         // seleção
         let sel_stroke = Stroke::new(1.0, SELECTION);
@@ -4954,6 +5009,20 @@ impl App {
     }
 
     /// Mira no ponto de "Ir para posição", que some em pouco mais de um segundo.
+    /// As abas dos objetos que têm detalhes, por cima do desenho.
+    fn paint_details_tabs(&self, painter: &egui::Painter, view: egui::Rect) {
+        for e in &self.elements {
+            if !details::can_have(e) || details::get(e).is_none() {
+                continue;
+            }
+            let r = details::tab_rect(e, &self.cam);
+            if view.intersects(r) {
+                let hover = self.details_hover.as_deref() == Some(e.id.as_str());
+                details::paint_tab(painter, r, self.dark, hover);
+            }
+        }
+    }
+
     fn paint_goto_mark(&mut self, painter: &egui::Painter) {
         const LIFE: f64 = 1.6;
         let Some((p, at)) = self.goto_mark else {

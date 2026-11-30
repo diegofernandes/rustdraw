@@ -10,6 +10,7 @@
 
 mod app;
 mod binding;
+mod details;
 mod edit;
 mod elbow;
 mod export;

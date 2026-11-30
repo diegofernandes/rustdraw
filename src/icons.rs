@@ -70,6 +70,7 @@ pub enum Icon {
     GoTo,
     Position,
     Minimap,
+    Details,
 }
 
 impl Icon {
@@ -386,6 +387,13 @@ impl Icon {
                  M11.2 11 H18 M17.7 10.7 V17 M18 16.8 H11 M11.3 17.1 V10.7",
                 "M12.8 12.5 h2.8 v2.6 h-2.8 z",
             ),
+            // um objeto com a aba de nota dobrada no canto de cima à direita
+            Icon::Details => (
+                "M3.4 7.2 H11.8 M3.6 6.8 V20.4 M3.2 20.2 H17.4 M17.1 20.6 V12.4 \
+                 M12.4 3.4 H20.8 M20.5 3.2 V9 M20.7 8.8 L17.8 11.7 M18.1 11.6 H12.2 \
+                 M12.5 11.8 V3.2 M14.4 6.6 H18.4",
+                "M17.9 9.1 L20.4 9.1 L17.9 11.6 z",
+            ),
         }
     }
 }
@@ -409,6 +417,44 @@ pub fn paint(p: &Painter, r: Rect, icon: Icon, col: Color32) {
         let pts: Vec<Pos2> = sub.flatten().into_iter().map(map).collect();
         p.add(Shape::convex_polygon(pts, col, Stroke::NONE));
     }
+}
+
+/// Preenche o caminho SVG `d` (grade de 24 px esticada no quadrado `r`);
+/// cada subcaminho deve ser convexo, ou quase.
+pub fn fill_path(p: &Painter, r: Rect, d: &str, col: Color32) {
+    let (origin, k) = grid(r);
+    for sub in parse(d) {
+        let pts: Vec<Pos2> = sub
+            .flatten()
+            .into_iter()
+            .map(|q| origin + egui::vec2(q[0], q[1]) * k)
+            .collect();
+        p.add(Shape::convex_polygon(pts, col, Stroke::NONE));
+    }
+}
+
+/// Traça o caminho SVG `d` com espessura `width` (na grade de 24 px).
+pub fn stroke_path(p: &Painter, r: Rect, d: &str, width: f32, col: Color32) {
+    let (origin, k) = grid(r);
+    let s = Stroke::new(width * k, col);
+    for sub in parse(d) {
+        let pts: Vec<Pos2> = sub
+            .flatten()
+            .into_iter()
+            .map(|q| origin + egui::vec2(q[0], q[1]) * k)
+            .collect();
+        if sub.closed {
+            p.add(Shape::closed_line(pts, s));
+        } else {
+            p.add(Shape::line(pts, s));
+        }
+    }
+}
+
+/// Origem e escala da grade de 24 px centrada no quadrado `r`.
+fn grid(r: Rect) -> (Pos2, f32) {
+    let k = r.width().min(r.height()) / 24.0;
+    (r.center() - egui::vec2(12.0, 12.0) * k, k)
 }
 
 // --- Caminhos SVG ---------------------------------------------------------
@@ -891,6 +937,7 @@ mod tests {
             Icon::GoTo,
             Icon::Position,
             Icon::Minimap,
+            Icon::Details,
         ];
         for icon in all {
             let (stroke, fill) = icon.paths();
@@ -922,6 +969,7 @@ mod tests {
             Icon::FlipH,
             Icon::FlipV,
             Icon::Minimap,
+            Icon::Details,
         ] {
             for sub in parse(icon.paths().1) {
                 let pts = sub.flatten();

@@ -20,6 +20,7 @@ Editor de diagramas no estilo **Excalidraw**, nativo em Rust e **100% offline** 
 - **Setas que grudam nas formas**: a ponta da seta liga num retângulo, losango, elipse ou texto e acompanha a forma quando ela é movida, redimensionada ou girada. Perto do meio de um lado, encaixa nesse **ponto fixo**; no resto da forma fica **livre**, mirando o centro e parando no contorno. Segure `Ctrl` (`Cmd` no macOS) ao arrastar para não grudar; mover só a seta a solta
 - **Frames**: áreas nomeadas (ferramenta `F`) para montar várias telas ou slides num desenho só. O que fica dentro do frame é recortado pela borda dele e anda junto quando ele é movido; arrastar um elemento para dentro ou para fora de um frame o coloca ou tira dele. Duplo clique no nome (ou `Enter` com o frame selecionado) renomeia. Apagar ou duplicar o frame leva o conteúdo junto. Para exportar um frame sozinho, selecione-o e use "Exportar frame…" no botão direito (ou marque "Somente o frame selecionado" na exportação): sai só o conteúdo, do tamanho exato do frame
 - **Notas adesivas**: ferramenta `N`. Um clique cola uma nota amarela (sem borda, com sombra e a ponta de baixo dobrada) e já abre para escrever; arrastar escolhe o tamanho. O texto começa em cima à esquerda, quebra na largura da nota e a nota cresce para baixo quando ele não cabe. Trocar a cor de fundo muda também a cor da dobra. No arquivo, a nota é um retângulo com texto dentro, então o Excalidraw abre normalmente (como um retângulo amarelo)
+- **Detalhes nos objetos**: qualquer objeto (forma, seta, linha, imagem, texto solto, desenho livre ou frame) guarda um texto em Markdown que não aparece no desenho, para contexto que não cabe no rótulo: responsáveis, requisitos, decisões. Escreve-se na seção "Detalhes" do painel de propriedades, com um objeto selecionado, ou pelo item "Adicionar detalhes…" do menu do botão direito. Um objeto com detalhes ganha uma aba dobrada cor de nota no canto de cima à direita; passar o mouse mostra o texto e o clique seleciona o objeto e abre o campo. No arquivo o texto fica em `customData.rustdrawDetails`, que o Excalidraw guarda sem mostrar
 - **Ponteiro laser**: para apresentar (ferramenta `K`, como no Excalidraw). Arrastar deixa um rastro vermelho que some sozinho em um segundo, sem criar elementos nem mexer no histórico. Continua funcionando no modo de visualização se estiver ativo ao entrar nele; `K` de novo volta para a seleção
 - **Biblioteca de formas**: guarde formas e grupos para reutilizar (botão **Biblioteca** no canto superior direito, `+` ou "Adicionar à biblioteca" no botão direito). Clique num item para inserir no centro da tela ou arraste para posicionar; `Shift+clique` marca itens para exportar ou remover. O botão direito num item renomeia, edita no canvas (altere, selecione e clique em "Salvar no item"), reordena, exporta ou remove; também dá para reordenar arrastando um item sobre outro. Remoções e edições podem ser desfeitas no próprio painel. Importa e exporta arquivos `.excalidrawlib` (versões 1 e 2) — dá para usar bibliotecas baixadas do Excalidraw sem depender do site. A biblioteca fica salva localmente no diretório de dados do usuário
 - **Compatível com `.excalidraw`**: abre e salva o mesmo JSON do excalidraw.com, preservando campos que o RustDraw não conhece. Ctrl+C gera o formato da área de transferência do Excalidraw — dá para colar direto lá
@@ -105,9 +106,9 @@ Para editar arquivos sem o editor aberto, use o `rustdraw mcp` também no Claude
 | Ferramenta | O que faz |
 |---|---|
 | `new_scene` | Cria um desenho vazio |
-| `get_scene` | Lista os elementos (id, tipo, posição, tamanho, texto, estilo, ligações) e, no editor aberto, os ids selecionados (`selected`) |
+| `get_scene` | Lista os elementos (id, tipo, posição, tamanho, texto, estilo, ligações, detalhes em Markdown) e, no editor aberto, os ids selecionados (`selected`) |
 | `add_elements` | Adiciona formas, textos, linhas, setas e imagens em lote; setas ligam em formas pelo id (`start`/`end`), formas, linhas e setas aceitam um rótulo (`label`), `{"type": "note", "label": "..."}` cria uma nota adesiva e imagens vêm de um arquivo (`{"type": "image", "path": "print.png"}`) |
-| `update_elements` | Muda posição, tamanho, estilo ou texto; setas ligadas e rótulos acompanham |
+| `update_elements` | Muda posição, tamanho, estilo, texto ou detalhes (`details`, em Markdown; `null` apaga); setas ligadas e rótulos acompanham |
 | `delete_elements` | Apaga elementos e solta as setas ligadas a eles |
 | `export_image` | Grava PNG, SVG ou TikZ (`.tex`): o desenho todo, um frame (`frame`), alguns elementos (`ids`) ou o que está selecionado no editor aberto (`selection: true`) |
 | `preview` | Devolve um PNG do desenho (ou de um frame, de alguns elementos ou da seleção, como no `export_image`) para o assistente conferir o resultado |
@@ -172,6 +173,7 @@ Os atalhos seguem os do [Excalidraw](https://excalidraw.com) (diálogo `?`). No 
 | `src/icons.rs` | Ícones da interface e ícone do app (caminhos SVG desenhados à mão) |
 | `src/frame.rs` | Frames: quem está dentro de qual, recorte, nomes |
 | `src/note.rs` | Notas adesivas: estilo, marca, dobra e sombra da nota |
+| `src/details.rs` | Detalhes nos objetos: o texto em `customData` e a aba no canto |
 | `src/laser.rs` | Ponteiro laser: rastro que afina e some com o tempo |
 | `src/minimap.rs` | Mini mapa: miniatura da cena (tiny-skia, em outra thread) e conversão mapa ↔ cena |
 | `src/fonts.rs` | Fontes embutidas |

@@ -2,6 +2,7 @@
 //! zoom/desfazer, editor de texto, exportação, ajuda e avisos.
 
 use crate::app::{App, Drag, Pending, SELECTION, Tool};
+use crate::details;
 use crate::icons::{self, Icon};
 use crate::model::{Element, parse_color};
 use crate::render;
@@ -463,6 +464,19 @@ fn props_panel(app: &mut App, ctx: &egui::Context) {
         sel_kinds.clone()
     };
     if kinds.is_empty() {
+        // um frame sozinho não tem estilo, mas pode ter detalhes
+        if has_details_target(app) {
+            egui::Area::new(Id::unique("props"))
+                .fixed_pos(pos2(12.0, 80.0))
+                .order(egui::Order::Middle)
+                .show(ctx, |ui| {
+                    panel_frame(ui).show(ui, |ui| {
+                        ui.set_width(196.0);
+                        ui.spacing_mut().item_spacing = vec2(4.0, 2.0);
+                        details_section(ui, app);
+                    });
+                });
+        }
         return;
     }
     let has = |ks: &[&str]| kinds.iter().any(|k| ks.contains(&k.as_str()));
@@ -926,9 +940,51 @@ fn props_panel(app: &mut App, ctx: &egui::Context) {
                             app.group_selected(false);
                         }
                     });
+                    details_section(ui, app);
                 }
             });
         });
+}
+
+/// Há um objeto só selecionado, fora da edição de texto, que pode ter
+/// detalhes?
+fn has_details_target(app: &App) -> bool {
+    app.editing.is_none() && app.single_selected().is_some_and(details::can_have)
+}
+
+/// Seção Detalhes do painel: o texto (Markdown) guardado no objeto
+/// selecionado. Não aparece no desenho; uma aba no canto avisa que existe.
+fn details_section(ui: &mut Ui, app: &mut App) {
+    if !has_details_target(app) {
+        return;
+    }
+    let mut text = app
+        .single_selected()
+        .map(|e| details::raw(e).to_string())
+        .unwrap_or_default();
+    section(ui, "Detalhes");
+    // texto longo rola dentro da caixa, sem esticar o painel para fora da tela
+    let resp = egui::ScrollArea::vertical()
+        .id_salt("details_scroll")
+        .max_height(180.0)
+        .show(ui, |ui| {
+            ui.add(
+                egui::TextEdit::multiline(&mut text)
+                    .id(Id::unique("details_field"))
+                    .desired_rows(4)
+                    .desired_width(f32::INFINITY)
+                    .hint_text("Escreva em Markdown…"),
+            )
+        })
+        .inner;
+    if std::mem::take(&mut app.focus_details) {
+        resp.request_focus();
+    }
+    if resp.changed() {
+        app.apply_prop("details", move |e| {
+            details::set(e, &text);
+        });
+    }
 }
 
 /// Divisória vertical da barra de ferramentas.
@@ -1208,6 +1264,7 @@ enum Act {
     Delete,
     ExportFrame,
     RenameFrame,
+    Details,
 }
 
 enum Entry {
@@ -1297,6 +1354,15 @@ fn context_entries(app: &App, on_element: bool) -> Vec<Entry> {
                 Item("Exportar frame…", "", Act::ExportFrame, None),
             ]);
         }
+        if has_details_target(app) {
+            let has = app.single_selected().and_then(details::get).is_some();
+            let label = if has {
+                "Editar detalhes…"
+            } else {
+                "Adicionar detalhes…"
+            };
+            v.extend([Sep, Item(label, "", Act::Details, None)]);
+        }
         let lock = if app.selection_locked() {
             "Destravar"
         } else {
@@ -1369,6 +1435,7 @@ fn act_icon(app: &App, act: Act) -> Icon {
         Act::Delete => Icon::Delete,
         Act::ExportFrame => Icon::ExportFrame,
         Act::RenameFrame => Icon::Frame,
+        Act::Details => Icon::Details,
     }
 }
 
@@ -1413,6 +1480,7 @@ fn run_act(app: &mut App, ctx: &egui::Context, act: Act, at: Pos2) {
                 app.rename_frame(&id);
             }
         }
+        Act::Details => app.focus_details = true,
     }
 }
 
