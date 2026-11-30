@@ -7,6 +7,7 @@
 //! `start`/`end` para ligar as pontas de uma seta em formas pelo id.
 
 use crate::binding::{self, ANCHORS, Binding};
+use crate::details;
 use crate::elbow;
 use crate::files;
 use crate::fonts::{self, Family};
@@ -330,6 +331,9 @@ pub fn summary(el: &Element, all: &[Element]) -> Value {
     if let Some(l) = &el.link {
         o.insert("link".into(), json!(l));
     }
+    if let Some(d) = details::get(el) {
+        o.insert("details".into(), json!(d));
+    }
     Value::Object(o)
 }
 
@@ -397,6 +401,15 @@ fn apply_common(el: &mut Element, s: &Spec) -> Result<(), String> {
     }
     if s.contains_key("link") {
         el.link = string(s, "link")?.map(String::from);
+    }
+    if s.contains_key("details") {
+        let text = string(s, "details")?.unwrap_or("");
+        if !text.is_empty() && !details::can_have(el) {
+            return Err(
+                "o texto de um rótulo não tem `details` próprios: escreva nos da forma".into(),
+            );
+        }
+        details::set(el, text);
     }
     if let Some(g) = s.get("groupIds").filter(|v| !v.is_null()) {
         el.group_ids = serde_json::from_value(g.clone())
@@ -978,6 +991,34 @@ mod tests {
         );
         let a = els.iter().find(|e| e.id == "a").unwrap();
         assert_eq!(a.group_ids, label.group_ids);
+    }
+
+    #[test]
+    fn details_are_markdown_kept_on_the_shape() {
+        let mut els = scene();
+        let md = "## API\n- timeout 5 s";
+        update(&mut els, &[json!({"id": "a", "details": md})]).unwrap();
+        let a = els.iter().find(|e| e.id == "a").unwrap();
+        assert_eq!(summary(a, &els)["details"], json!(md));
+        assert_eq!(a.extra["customData"]["rustdrawDetails"], json!(md));
+        // o rótulo não tem detalhes próprios
+        let label = label_of(&els, "a").unwrap().id.clone();
+        let e = update(&mut els, &[json!({"id": label, "details": "x"})]).unwrap_err();
+        assert!(e.contains("rótulo"), "{e}");
+        // null apaga
+        update(&mut els, &[json!({"id": "a", "details": null})]).unwrap();
+        let a = els.iter().find(|e| e.id == "a").unwrap();
+        assert!(summary(a, &els).get("details").is_none());
+        // na criação também
+        let ids = add(
+            &mut els,
+            &mut Map::new(),
+            &[json!({"type": "note", "label": "oi", "details": "**mais**"})],
+        )
+        .unwrap();
+        let n = els.iter().find(|e| e.id == ids[0]).unwrap();
+        assert!(note::is_note(n));
+        assert_eq!(details::get(n), Some("**mais**"));
     }
 
     #[test]

@@ -628,6 +628,7 @@ fn element_schema(creating: bool) -> Value {
         "arrowType": {"type": "string", "enum": ["sharp", "round", "elbow"], "description": "Setas: sharp (reta), round (curva, padrão) ou elbow (cotovelo: só segmentos horizontais e verticais, contornando as formas ligadas)."},
         "locked": {"type": "boolean"},
         "link": {"type": ["string", "null"]},
+        "details": {"type": ["string", "null"], "description": "Detalhes do objeto, em Markdown: contexto que não cabe no rótulo (responsáveis, requisitos, decisões). Não aparecem no desenho; uma aba no canto avisa que existem e o usuário lê no editor. null ou \"\" apaga. Não vale para o texto que é rótulo de outra forma (use a forma)."},
         "groupIds": {"type": "array", "items": {"type": "string"}}
     });
     let required = if creating {
@@ -657,7 +658,7 @@ fn tools() -> Value {
         },
         {
             "name": "get_scene",
-            "description": "Lista os elementos do desenho (id, tipo, posição, tamanho, texto, estilo, ligações das setas, rótulos) e a área ocupada. No editor aberto, `selected` traz os ids selecionados pelo usuário.",
+            "description": "Lista os elementos do desenho (id, tipo, posição, tamanho, texto, estilo, ligações das setas, rótulos, detalhes em Markdown) e a área ocupada. No editor aberto, `selected` traz os ids selecionados pelo usuário.",
             "inputSchema": {"type": "object", "properties": {
                 "file": file_prop(),
                 "raw": {"type": "boolean", "description": "Devolve o JSON completo do arquivo."}
