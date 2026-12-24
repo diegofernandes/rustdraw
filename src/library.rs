@@ -62,8 +62,16 @@ fn clean(mut els: Vec<Element>) -> Vec<Element> {
     els
 }
 
+/// Uma biblioteca lida: os itens e quantos ficaram de fora por ter erro.
+#[derive(Debug, Default)]
+pub struct Loaded {
+    pub items: Vec<LibraryItem>,
+    pub bad: usize,
+}
+
 /// Lê um `.excalidrawlib` (versão 1, com `library`, ou 2, com `libraryItems`).
-pub fn parse(text: &str) -> Result<Vec<LibraryItem>, String> {
+/// Um item com erro é pulado, sem perder os outros.
+pub fn parse(text: &str) -> Result<Loaded, String> {
     let v: Value = serde_json::from_str(text).map_err(|e| format!("JSON inválido: {e}"))?;
     if v.get("type").and_then(|t| t.as_str()) != Some("excalidrawlib") {
         return Err("não é um arquivo de biblioteca (.excalidrawlib)".into());
@@ -74,26 +82,27 @@ pub fn parse(text: &str) -> Result<Vec<LibraryItem>, String> {
         .and_then(|l| l.as_array())
         .cloned()
         .unwrap_or_default();
-    let mut items = vec![];
+    let mut out = Loaded::default();
     for raw in list {
         let item = if raw.is_array() {
             // formato antigo: cada item é só a lista de elementos
-            let els: Vec<Element> = serde_json::from_value(raw)
-                .map_err(|e| format!("item da biblioteca inválido: {e}"))?;
-            LibraryItem::new(els)
+            serde_json::from_value(raw).map(LibraryItem::new)
         } else {
             serde_json::from_value::<LibraryItem>(raw)
-                .map_err(|e| format!("item da biblioteca inválido: {e}"))?
+        };
+        let Ok(item) = item else {
+            out.bad += 1;
+            continue;
         };
         let item = LibraryItem {
             elements: clean(item.elements),
             ..item
         };
         if !item.elements.is_empty() {
-            items.push(item);
+            out.items.push(item);
         }
     }
-    Ok(items)
+    Ok(out)
 }
 
 /// Serializa no formato da versão 2, igual ao "Exportar biblioteca" do Excalidraw.
@@ -178,7 +187,7 @@ pub fn path() -> Option<PathBuf> {
     dirs::data_dir().map(|d| d.join("rustdraw").join(format!("biblioteca.{EXT}")))
 }
 
-pub fn load(p: &Path) -> Result<Vec<LibraryItem>, String> {
+pub fn load(p: &Path) -> Result<Loaded, String> {
     let text = std::fs::read_to_string(p).map_err(|e| e.to_string())?;
     parse(&text)
 }
@@ -207,7 +216,7 @@ mod tests {
             [{"id":"a","type":"rectangle","x":0,"y":0,"width":10,"height":10}],
             [{"id":"b","type":"ellipse","x":0,"y":0,"width":5,"height":5,"isDeleted":true}]
         ]}"#;
-        let items = parse(v1).unwrap();
+        let items = parse(v1).unwrap().items;
         assert_eq!(
             items.len(),
             1,
@@ -219,7 +228,7 @@ mod tests {
         let v2 = r#"{"type":"excalidrawlib","version":2,"source":"https://excalidraw.com",
           "libraryItems":[{"id":"x","status":"published","created":5,"name":"Caixa",
             "elements":[{"id":"a","type":"rectangle","x":0,"y":0,"width":10,"height":10}]}]}"#;
-        let items = parse(v2).unwrap();
+        let items = parse(v2).unwrap().items;
         assert_eq!(items[0].id, "x");
         assert_eq!(items[0].name.as_deref(), Some("Caixa"));
         assert_eq!(items[0].created, 5);
@@ -229,10 +238,23 @@ mod tests {
     }
 
     #[test]
+    fn a_broken_item_does_not_take_the_others_with_it() {
+        let lib = parse(
+            r#"{"type":"excalidrawlib","version":2,"libraryItems":[
+              {"id":"x","elements":[{"id":"a","type":"rectangle","x":0,"y":0,"strokeWidth":null}]},
+              {"id":"y","elements":[{"id":"b","type":"ellipse","x":0,"y":0}]},
+              7]}"#,
+        )
+        .unwrap();
+        assert_eq!((lib.items.len(), lib.bad), (1, 2));
+        assert_eq!(lib.items[0].id, "y");
+    }
+
+    #[test]
     fn roundtrip_and_merge() {
         let r = Element::new("rectangle", 0.0, 0.0, &Style::default());
         let mut items = vec![LibraryItem::new(vec![r.clone()])];
-        let back = parse(&to_json(&items)).unwrap();
+        let back = parse(&to_json(&items)).unwrap().items;
         assert_eq!(back, items);
         assert!(to_json(&items).contains("\"version\": 2"));
 
@@ -298,7 +320,7 @@ mod tests {
             &Style::default(),
         )])];
         save(&p, &items).unwrap();
-        assert_eq!(load(&p).unwrap(), items);
+        assert_eq!(load(&p).unwrap().items, items);
         let _ = std::fs::remove_dir_all(dir);
     }
 }

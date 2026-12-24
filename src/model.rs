@@ -526,6 +526,11 @@ impl SceneFile {
         if !matches!(kind, "excalidraw" | "excalidraw/clipboard" | "") {
             return Err(format!("tipo de arquivo não suportado: {kind}"));
         }
+        // sem isto, qualquer JSON (um package.json) abriria como desenho vazio
+        // e seria trocado por um ao salvar
+        if kind.is_empty() && !v.get("elements").is_some_and(Value::is_array) {
+            return Err("o arquivo não é um desenho do Excalidraw".into());
+        }
         let mut f: SceneFile =
             serde_json::from_value(v).map_err(|e| format!("estrutura inválida: {e}"))?;
         f.elements.retain(|e| !e.is_deleted);
@@ -661,6 +666,21 @@ pub fn dark_filter(c: [u8; 4]) -> [u8; 4] {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn json_that_is_not_a_drawing_is_refused() {
+        for text in [
+            r#"{"name": "app", "dependencies": {}}"#,
+            r#"{"elements": {"a": 1}}"#,
+            "{}",
+            "[]",
+        ] {
+            assert!(SceneFile::parse(text).is_err(), "{text}");
+        }
+        // desenhos escritos à mão, sem `type`, continuam abrindo
+        assert!(SceneFile::parse(r#"{"elements": []}"#).is_ok());
+        assert!(SceneFile::parse(r#"{"type": "excalidraw"}"#).is_ok());
+    }
 
     #[test]
     fn parse_and_roundtrip_preserves_unknown_fields() {

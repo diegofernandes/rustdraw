@@ -15,6 +15,7 @@ use crate::mcp;
 use crate::model::{Element, SceneFile, Style, clipboard_json, new_id, rand_seed};
 use crate::note;
 use crate::render::{self, Cam, PaintCtx};
+use crate::session::{self, has_unsaved_work};
 use crate::snap;
 use crate::watch::Watch;
 use egui::{Color32, CursorIcon, Key, Modifiers, PointerButton, Pos2, Sense, Stroke, StrokeKind};
@@ -303,8 +304,16 @@ pub struct App {
     /// Diálogo de arquivos aberto, aguardando a escolha do usuário.
     dialog: Option<DialogTask>,
     ctx: egui::Context,
-    /// Onde o desenho e as preferências são guardados automaticamente.
+    /// Onde o desenho é guardado automaticamente (só desta janela).
     autosave: Option<PathBuf>,
+    /// A reserva desse autosave, solta quando a janela fecha.
+    slot: Option<session::Slot>,
+    /// Oferecer a volta de um desenho não salvo de outra janela já fechada.
+    pub offer_recovery: bool,
+    /// Onde as preferências ficam (todas as janelas usam o mesmo arquivo).
+    prefs_path: Option<PathBuf>,
+    /// As preferências como estão no arquivo, pelo que esta janela sabe.
+    prefs_known: Map<String, Value>,
     /// A thread que grava o autosave, criada na primeira gravação.
     saver: Option<Sender<SaveJob>>,
     /// Forma (e ponto de encaixe) onde a ponta da seta vai ligar, para destacar.
@@ -326,6 +335,11 @@ pub struct App {
     frame_hint: Option<String>,
     /// Biblioteca pessoal (itens mais recentes primeiro).
     pub library: Vec<LibraryItem>,
+    /// Onde a biblioteca pessoal é gravada.
+    library_path: Option<PathBuf>,
+    /// Itens que estavam no arquivo da biblioteca na última leitura ou
+    /// gravação: os que aparecerem além destes vieram de outra janela.
+    library_known: HashSet<String>,
     pub show_library: bool,
     /// Itens marcados no painel da biblioteca (Shift+clique).
     pub library_selected: HashSet<String>,
@@ -343,7 +357,11 @@ pub struct App {
 
 /// O que fazer com o caminho escolhido no diálogo de arquivos.
 enum DialogKind {
-    Open,
+    /// Abrir um desenho. `discard` é a assinatura do desenho que o usuário já
+    /// aceitou perder; se ele mudou com o diálogo aberto, pergunta de novo.
+    Open {
+        discard: Option<u64>,
+    },
     /// Salvar e, se der certo, seguir com a ação adiada pela confirmação.
     Save(Option<Pending>),
     Export {
@@ -410,8 +428,9 @@ fn spawn_dialog(
 const NO_DIALOG: &str =
     "Diálogo de arquivos indisponível (no Linux, instale xdg-desktop-portal ou zenity)";
 
-pub fn autosave_path() -> Option<PathBuf> {
-    dirs::data_dir().map(|d| d.join("rustdraw").join("autosave.excalidraw"))
+/// Pasta de dados do rustdraw (autosaves e preferências).
+fn data_dir() -> Option<PathBuf> {
+    dirs::data_dir().map(|d| d.join("rustdraw"))
 }
 
 /// Muda sempre que um elemento muda (todo `touch` troca o `versionNonce`; a
@@ -436,12 +455,6 @@ fn saved_path(f: &SceneFile) -> Option<PathBuf> {
         .get("rustdrawFilePath")
         .and_then(|v| v.as_str())
         .map(PathBuf::from)
-}
-
-/// O autosave tem um desenho com alterações que não estão em arquivo nenhum.
-fn has_unsaved_work(f: &SceneFile) -> bool {
-    !f.elements.is_empty()
-        && f.app_state.get("rustdrawDirty").and_then(|v| v.as_bool()) == Some(true)
 }
 
 fn same_file(a: &std::path::Path, b: &std::path::Path) -> bool {
@@ -495,6 +508,8 @@ const MAX_DECODING: usize = 2;
 /// Um pedido para a thread que grava o autosave.
 enum SaveJob {
     Write(PathBuf, SceneFile),
+    /// Preferências que mudaram nesta janela.
+    Prefs(PathBuf, Map<String, Value>),
     /// Avisa quando o que foi pedido antes estiver no disco.
     Flush(Sender<()>),
 }
@@ -502,9 +517,11 @@ enum SaveJob {
 impl SaveJob {
     fn run(self) {
         match self {
-            // o autosave guarda a chave do endereço MCP
             SaveJob::Write(path, f) => {
                 let _ = crate::edit::write_private(&path, f.to_json().as_bytes());
+            }
+            SaveJob::Prefs(path, changes) => {
+                let _ = session::update_prefs(&path, changes);
             }
             SaveJob::Flush(done) => {
                 let _ = done.send(());
@@ -522,13 +539,16 @@ fn spawn_saver() -> Sender<SaveJob> {
             let mut jobs = vec![first];
             jobs.extend(rx.try_iter());
             let newest = jobs.iter().rposition(|j| matches!(j, SaveJob::Write(..)));
-            if let Some(i) = newest {
-                jobs.swap_remove(i).run();
+            let mut waiting = vec![];
+            for (i, job) in jobs.into_iter().enumerate() {
+                match job {
+                    SaveJob::Write(..) if Some(i) != newest => {}
+                    // quem esperava, só depois das gravações
+                    SaveJob::Flush(_) => waiting.push(job),
+                    _ => job.run(),
+                }
             }
-            // quem esperava, só depois da gravação
-            jobs.into_iter()
-                .filter(|j| matches!(j, SaveJob::Flush(_)))
-                .for_each(SaveJob::run);
+            waiting.into_iter().for_each(SaveJob::run);
         }
     });
     tx
@@ -598,17 +618,21 @@ fn snap(v: f32, on: bool) -> f32 {
 
 impl App {
     pub fn new(cc: &eframe::CreationContext<'_>, open: Option<PathBuf>) -> Self {
-        let library = library::path()
-            .filter(|p| p.exists())
-            .and_then(|p| library::load(&p).ok())
-            .unwrap_or_default();
-        let mut app = Self::empty(cc.egui_ctx.clone(), autosave_path(), library);
+        let dir = data_dir();
+        let slot = dir.as_deref().and_then(session::claim);
+        let autosave = slot.as_ref().map(|s| s.path.clone());
+        let mut app = Self::empty(cc.egui_ctx.clone(), autosave, vec![]);
+        app.offer_recovery = slot.as_ref().is_some_and(|s| s.others_unsaved > 0);
+        app.slot = slot;
+        app.prefs_path = dir.map(|d| d.join("preferencias.json"));
+        app.library_path = library::path();
         app.start(open);
+        app.load_library();
         app
     }
 
     /// Editor vazio, sem ler nada do disco. `autosave` é onde ele grava o
-    /// desenho e as preferências.
+    /// desenho.
     fn empty(ctx: egui::Context, autosave: Option<PathBuf>, library: Vec<LibraryItem>) -> Self {
         let hand_ok = setup_fonts(&ctx);
         ctx.options_mut(|o| o.zoom_with_keyboard = false);
@@ -685,6 +709,10 @@ impl App {
             dialog: None,
             ctx,
             autosave,
+            slot: None,
+            offer_recovery: false,
+            prefs_path: None,
+            prefs_known: Map::new(),
             saver: None,
             bind_hint: None,
             point_sel: None,
@@ -695,7 +723,9 @@ impl App {
             frame_labels: vec![],
             renaming: None,
             frame_hint: None,
+            library_known: library.iter().map(|i| i.id.clone()).collect(),
             library,
+            library_path: None,
             show_library: false,
             library_selected: HashSet::new(),
             library_drag: None,
@@ -706,21 +736,29 @@ impl App {
         }
     }
 
-    /// Abre o editor: as preferências vêm sempre do autosave; o desenho vem de
-    /// `open` ou, sem ele, do autosave.
+    /// Abre o editor com as preferências guardadas; o desenho vem de `open`
+    /// ou, sem ele, do autosave.
     ///
     /// Se o autosave guarda alterações não salvas de outro desenho, elas
     /// voltam primeiro e o usuário decide (salvar, descartar ou cancelar)
     /// antes de `open` substituí-las.
     fn start(&mut self, open: Option<PathBuf>) {
-        let saved = self
-            .autosave
-            .as_deref()
-            .filter(|p| p.exists())
-            .and_then(|p| std::fs::read_to_string(p).ok())
-            .and_then(|t| SceneFile::parse(&t).ok());
-        if let Some(f) = &saved {
-            self.load_prefs(&f.app_state);
+        let mut saved = None;
+        let mut broken = None;
+        if let Some(p) = self.autosave.as_deref().filter(|p| p.exists()) {
+            match std::fs::read_to_string(p)
+                .map_err(|e| e.to_string())
+                .and_then(|t| SceneFile::parse(&t))
+            {
+                Ok(f) => saved = Some(f),
+                // a próxima gravação passaria por cima do que ainda dá para salvar
+                Err(_) => broken = crate::edit::keep_copy(p).ok(),
+            }
+        }
+        self.start_prefs(saved.as_ref().map(|f| &f.app_state));
+        // uma janela a mais só volta com o que não foi salvo
+        if self.slot.as_ref().is_some_and(|s| s.extra) {
+            saved = saved.filter(has_unsaved_work);
         }
         match (open, saved) {
             (None, Some(f)) => self.restore(f),
@@ -734,9 +772,83 @@ impl App {
             (Some(p), _) => self.load_path(&p),
             (None, None) => {}
         }
+        if let Some(copy) = broken {
+            self.toast(format!(
+                "O salvamento automático estava danificado; ficou uma cópia em {}",
+                copy.display()
+            ));
+        }
     }
 
-    /// Tema, encaixe e a configuração da edição por IA guardados no autosave.
+    /// Lê as preferências. Até a v0.1.17 elas ficavam no autosave (`old`).
+    fn start_prefs(&mut self, old: Option<&Value>) {
+        let stored = self.prefs_path.as_deref().and_then(session::read_prefs);
+        match (&stored, old) {
+            (Some(m), _) => self.load_prefs(&Value::Object(m.clone())),
+            (None, Some(old)) => self.load_prefs(old),
+            (None, None) => {}
+        }
+        // o que ainda não está no arquivo conta como mudança
+        let stored = stored.unwrap_or_default();
+        self.prefs_known = self.prefs();
+        self.prefs_known.retain(|k, _| stored.contains_key(k));
+        // já, e não junto com o autosave: ele deixa de levar as preferências
+        if let Some(p) = &self.prefs_path {
+            let changes = self.changed_prefs();
+            if !changes.is_empty() && session::update_prefs(p, changes).is_ok() {
+                self.prefs_known = self.prefs();
+            }
+        }
+    }
+
+    /// As preferências desta janela, como vão para o arquivo.
+    fn prefs(&self) -> Map<String, Value> {
+        let theme = if self.dark { "dark" } else { "light" };
+        [
+            ("theme", Value::from(theme)),
+            ("objectsSnapModeEnabled", self.snap.into()),
+            ("rustdrawMinimap", self.minimap.show.into()),
+            ("rustdrawMcpLive", self.live.is_some().into()),
+            ("rustdrawMcpToken", self.live_token.clone().into()),
+            ("rustdrawMcpTrusted", self.live_trusted.clone().into()),
+        ]
+        .into_iter()
+        .map(|(k, v)| (k.to_string(), v))
+        .collect()
+    }
+
+    /// Só o que mudou nesta janela, para não desfazer o que outra mudou.
+    fn changed_prefs(&self) -> Map<String, Value> {
+        let mut now = self.prefs();
+        now.retain(|k, v| self.prefs_known.get(k) != Some(v));
+        now
+    }
+
+    /// Pega a chave e os assistentes permitidos que outra janela tenha
+    /// trocado, para uma chave antiga não voltar a valer aqui.
+    fn refresh_live_prefs(&mut self) {
+        let Some(m) = self.prefs_path.as_deref().and_then(session::read_prefs) else {
+            return;
+        };
+        let mine = self.changed_prefs();
+        let token = m.get("rustdrawMcpToken").and_then(|v| v.as_str());
+        if let Some(t) = token.filter(|t| !t.is_empty())
+            && !mine.contains_key("rustdrawMcpToken")
+        {
+            self.live_token = t.to_string();
+            self.prefs_known.insert("rustdrawMcpToken".into(), t.into());
+        }
+        if let Some(v) = m.get("rustdrawMcpTrusted")
+            && !mine.contains_key("rustdrawMcpTrusted")
+            && let Ok(list) = serde_json::from_value(v.clone())
+        {
+            self.live_trusted = list;
+            self.prefs_known
+                .insert("rustdrawMcpTrusted".into(), v.clone());
+        }
+    }
+
+    /// Tema, encaixe e a configuração da edição por IA.
     fn load_prefs(&mut self, state: &Value) {
         self.dark = state
             .get("theme")
@@ -992,27 +1104,42 @@ impl App {
     /// Abre um arquivo, perguntando antes se há alterações não salvas
     /// (bibliotecas só entram na biblioteca, então não perguntam).
     pub fn open_path(&mut self, p: &std::path::Path) {
-        if self.dirty
-            && !self.elements.is_empty()
-            && self.confirm.is_none()
-            && !std::fs::read_to_string(p).is_ok_and(|t| library::is_library(&t))
+        if self.has_unsaved() && !std::fs::read_to_string(p).is_ok_and(|t| library::is_library(&t))
         {
-            self.confirm = Some(Pending::OpenPath(p.to_path_buf()));
+            self.ask(Pending::OpenPath(p.to_path_buf()));
             return;
         }
         self.load_path(p);
     }
 
+    /// Há alterações que se perderiam ao trocar de desenho?
+    fn has_unsaved(&self) -> bool {
+        self.dirty && !self.elements.is_empty()
+    }
+
+    /// Mostra a pergunta de `p`. Com outra já aberta vale o último pedido, e
+    /// nada é feito sem resposta. A de arquivo alterado por outro programa
+    /// não sai do lugar: ela não apareceria de novo.
+    pub fn ask(&mut self, p: Pending) {
+        if self.confirm != Some(Pending::Reload) {
+            self.confirm = Some(p);
+        }
+    }
+
     pub fn open_dialog(&mut self) {
-        if self.dirty && !self.elements.is_empty() && self.confirm.is_none() {
-            self.confirm = Some(Pending::Open);
+        if self.has_unsaved() {
+            self.ask(Pending::Open);
             return;
         }
+        self.pick_drawing(None);
+    }
+
+    fn pick_drawing(&mut self, discard: Option<u64>) {
         let fut = rfd::AsyncFileDialog::new()
             .set_title("Abrir desenho")
             .add_filter("Excalidraw", &["excalidraw", "json", library::EXT])
             .pick_file();
-        self.start_dialog(DialogKind::Open, fut);
+        self.start_dialog(DialogKind::Open { discard }, fut);
     }
 
     /// Mostra o diálogo, a não ser que já haja um aberto.
@@ -1038,8 +1165,11 @@ impl App {
             return;
         };
         match task.kind {
-            DialogKind::Open => match r {
-                Ok(Some(p)) => self.load_path(&p),
+            DialogKind::Open { discard } => match r {
+                Ok(Some(p)) if discard == Some(scene_signature(&self.elements)) => {
+                    self.load_path(&p)
+                }
+                Ok(Some(p)) => self.open_path(&p),
                 Ok(None) => {}
                 Err(()) => self.toast(format!(
                     "{NO_DIALOG}. Dica: arraste o arquivo para a janela."
@@ -1116,10 +1246,51 @@ impl App {
         let ids: HashSet<&str> = self.library.iter().map(|i| i.id.as_str()).collect();
         self.library_selected.retain(|s| ids.contains(s.as_str()));
         self.library_thumbs.retain(|k, _| ids.contains(k.as_str()));
-        if let Some(p) = library::path()
-            && let Err(e) = library::save(&p, &self.library)
+        if let Some(p) = self.library_path.clone()
+            && let Err(e) = self.write_library(&p)
         {
             self.toast(format!("Erro ao salvar a biblioteca: {e}"));
+        }
+    }
+
+    /// Grava a biblioteca em `p` sem perder o que já está lá: junta os itens
+    /// que outra janela acrescentou e, se algo do arquivo não deu para ler,
+    /// guarda antes uma cópia dele.
+    fn write_library(&mut self, p: &std::path::Path) -> Result<(), String> {
+        if p.exists() {
+            let disk = library::load(p);
+            if disk.as_ref().map_or(true, |l| l.bad > 0) {
+                crate::edit::keep_copy(p)?;
+            }
+            let mut new = disk.unwrap_or_default().items;
+            new.retain(|i| !self.library_known.contains(&i.id));
+            if let Some((before, _)) = &mut self.library_undo {
+                library::merge(before, new.clone());
+            }
+            library::merge(&mut self.library, new);
+        }
+        library::save(p, &self.library)?;
+        self.library_known = self.library.iter().map(|i| i.id.clone()).collect();
+        Ok(())
+    }
+
+    /// Lê a biblioteca pessoal ao abrir, avisando se algo ficou de fora.
+    fn load_library(&mut self) {
+        let Some(p) = self.library_path.clone().filter(|p| p.exists()) else {
+            return;
+        };
+        match library::load(&p) {
+            Ok(l) => {
+                if l.bad > 0 {
+                    self.toast(format!(
+                        "Itens da biblioteca com erro, que não aparecem: {}. O arquivo original será guardado numa cópia.",
+                        l.bad
+                    ));
+                }
+                self.library_known = l.items.iter().map(|i| i.id.clone()).collect();
+                self.library = l.items;
+            }
+            Err(e) => self.toast(format!("Não foi possível ler a biblioteca: {e}")),
         }
     }
 
@@ -1138,16 +1309,22 @@ impl App {
     /// Junta os itens de um `.excalidrawlib` à biblioteca.
     pub fn import_library_text(&mut self, text: &str) {
         match library::parse(text) {
-            Ok(items) => {
+            Ok(library::Loaded { items, bad }) => {
                 let total = items.len();
                 let n = library::merge(&mut self.library, items);
                 self.save_library();
                 self.show_library = true;
-                self.toast(match (n, total) {
+                let msg = match (n, total) {
+                    (0, 0) if bad > 0 => "Nenhum item da biblioteca pôde ser lido".to_string(),
                     (0, 0) => "A biblioteca importada está vazia".to_string(),
                     (0, _) => "Esses itens já estão na biblioteca".to_string(),
                     (1, _) => "1 item importado para a biblioteca".to_string(),
                     _ => format!("{n} itens importados para a biblioteca"),
+                };
+                self.toast(match bad {
+                    _ if total == 0 => msg,
+                    0 => msg,
+                    _ => format!("{msg} ({bad} com erro ficaram de fora)"),
                 });
             }
             Err(e) => self.toast(format!("Não foi possível importar: {e}")),
@@ -1366,12 +1543,14 @@ impl App {
         self.cam.w(view.center())
     }
 
-    /// Executa a ação que esperava a confirmação de alterações não salvas.
+    /// Executa a ação que esperava a confirmação: o usuário já salvou ou
+    /// aceitou perder as alterações, então não pergunta de novo. Até a ação
+    /// dar certo, o desenho continua marcado como não salvo.
     pub fn run_pending(&mut self, p: Pending) {
         match p {
-            Pending::New => self.new_scene(),
-            Pending::Open => self.open_dialog(),
-            Pending::OpenPath(p) => self.open_path(&p),
+            Pending::New => self.clear_scene(),
+            Pending::Open => self.pick_drawing(Some(scene_signature(&self.elements))),
+            Pending::OpenPath(p) => self.load_path(&p),
             Pending::Clear => self.clear_canvas(),
             Pending::ClearLibrary => self.remove_library_items(),
             Pending::Reload => self.reload_from_disk(None),
@@ -1412,6 +1591,7 @@ impl App {
             return;
         }
         if on {
+            self.refresh_live_prefs();
             if self.live_token.is_empty() {
                 self.live_token = live::new_token();
             }
@@ -1681,10 +1861,15 @@ impl App {
     }
 
     pub fn new_scene(&mut self) {
-        if self.dirty && !self.elements.is_empty() && self.confirm.is_none() {
-            self.confirm = Some(Pending::New);
+        if self.has_unsaved() {
+            self.ask(Pending::New);
             return;
         }
+        self.clear_scene();
+    }
+
+    /// Começa um desenho vazio, sem perguntar.
+    fn clear_scene(&mut self) {
         let bg = self.view_bg.clone();
         self.apply_scene(SceneFile::new(vec![], &bg, self.grid));
         self.file_path = None;
@@ -1754,28 +1939,49 @@ impl App {
                 obj.insert("rustdrawFilePath".into(), fp.to_string_lossy().into());
             }
             obj.insert("rustdrawDirty".into(), self.dirty.into());
-            obj.insert(
-                "theme".into(),
-                if self.dark { "dark" } else { "light" }.into(),
-            );
-            obj.insert("objectsSnapModeEnabled".into(), self.snap.into());
-            obj.insert("rustdrawMinimap".into(), self.minimap.show.into());
-            obj.insert("rustdrawMcpLive".into(), self.live.is_some().into());
-            obj.insert("rustdrawMcpToken".into(), self.live_token.clone().into());
-            obj.insert(
-                "rustdrawMcpTrusted".into(),
-                serde_json::json!(self.live_trusted),
-            );
         }
         // montar o JSON e gravar ficam com outra thread: num desenho com
         // muitas imagens isso travava a janela a cada pausa
-        let job = SaveJob::Write(path, f);
+        self.send_job(SaveJob::Write(path, f));
+        let changes = self.changed_prefs();
+        if let Some(p) = self.prefs_path.clone()
+            && !changes.is_empty()
+        {
+            self.prefs_known.extend(changes.clone());
+            self.send_job(SaveJob::Prefs(p, changes));
+        }
+        self.autosave_pending = false;
+    }
+
+    fn send_job(&mut self, job: SaveJob) {
         if let Err(back) = self.saver.get_or_insert_with(spawn_saver).send(job) {
             // a thread morreu: grava daqui mesmo
             self.saver = None;
             back.0.run();
         }
-        self.autosave_pending = false;
+    }
+
+    /// A janela vai fechar: grava o que falta. O autosave de uma janela a
+    /// mais só fica se guarda algo que não está em arquivo nenhum.
+    pub fn close(&mut self) {
+        self.flush_autosave();
+        if let Some(s) = self.slot.as_ref().filter(|s| s.extra)
+            && !self.has_unsaved()
+        {
+            let _ = std::fs::remove_file(&s.path);
+        }
+    }
+
+    /// Abre outra janela, que encontra sozinha o desenho não salvo que ficou.
+    pub fn recover_in_new_window(&mut self) {
+        self.offer_recovery = false;
+        match std::env::current_exe().and_then(|exe| std::process::Command::new(exe).spawn()) {
+            // espera em outra thread, para não sobrar um processo zumbi
+            Ok(mut child) => {
+                std::thread::spawn(move || child.wait());
+            }
+            Err(e) => self.toast(format!("Não foi possível abrir outra janela: {e}")),
+        }
     }
 
     /// Grava o que falta do autosave e espera chegar no disco (ao sair).
@@ -4454,7 +4660,7 @@ impl App {
             self.show_export = true;
         }
         if (k(cmd, Key::Delete) || k(cmd, Key::Backspace)) && !self.elements.is_empty() {
-            self.confirm = Some(Pending::Clear);
+            self.ask(Pending::Clear);
         }
 
         // --- edição ---
@@ -5094,7 +5300,7 @@ impl App {
 
 impl Drop for App {
     fn drop(&mut self) {
-        self.flush_autosave();
+        self.close();
     }
 }
 
@@ -5357,6 +5563,7 @@ mod tests {
 
     fn app_with(saved: &std::path::Path, open: Option<PathBuf>) -> App {
         let mut app = App::empty(egui::Context::default(), Some(saved.into()), vec![]);
+        app.prefs_path = Some(saved.with_file_name("preferencias.json"));
         app.start(open);
         app
     }
@@ -5593,8 +5800,13 @@ mod tests {
         assert_eq!(app.elements.len(), 3);
         assert_eq!(app.file_path.as_deref(), Some(b.as_path()));
         app.flush_autosave();
+        // as preferências saíram do autosave para o arquivo delas
         let back = SceneFile::parse(&std::fs::read_to_string(&saved).unwrap()).unwrap();
-        assert_eq!(back.app_state["rustdrawMcpToken"], "chave-antiga");
+        assert!(back.app_state.get("rustdrawMcpToken").is_none());
+        let app = app_with(&saved, None);
+        assert!(app.dark && app.snap);
+        assert_eq!(app.live_token, "chave-antiga");
+        assert_eq!(app.live_trusted, ["claude-code"]);
         let _ = std::fs::remove_dir_all(&dir);
     }
 
@@ -5640,7 +5852,6 @@ mod tests {
         assert_eq!(app.elements.len(), 1, "o desenho não salvo voltou");
         assert_eq!(app.confirm, Some(Pending::OpenPath(b.clone())));
         // "Descartar" na pergunta
-        app.dirty = false;
         let pending = app.confirm.take().unwrap();
         app.run_pending(pending);
         assert_eq!(app.elements.len(), 3);
@@ -5651,6 +5862,216 @@ mod tests {
         let app = app_with(&saved, Some(b.clone()));
         assert_eq!(app.elements.len(), 1);
         assert!(app.dirty && app.confirm.is_none());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// Uma janela do editor com a pasta de dados `dir`, como `App::new` faz.
+    fn window(dir: &std::path::Path, open: Option<PathBuf>) -> App {
+        let slot = session::claim(dir).unwrap();
+        let mut app = App::empty(egui::Context::default(), Some(slot.path.clone()), vec![]);
+        app.offer_recovery = slot.others_unsaved > 0;
+        app.slot = Some(slot);
+        app.prefs_path = Some(dir.join("preferencias.json"));
+        app.start(open);
+        app
+    }
+
+    fn draw(app: &mut App) {
+        let before = app.elements.clone();
+        app.elements.push(rect(0.0));
+        app.commit(before);
+    }
+
+    #[test]
+    fn a_second_window_does_not_touch_the_drawing_of_the_first() {
+        let dir = tmp_dir();
+        let b = drawing(&dir, "b.excalidraw", 3);
+        let mut first = window(&dir, None);
+        draw(&mut first);
+        first.write_autosave();
+        first.flush_autosave();
+        // antes, a segunda janela pegava o desenho da primeira e, ao
+        // descartar, apagava a única cópia dele
+        let second = window(&dir, Some(b));
+        assert_eq!(second.elements.len(), 3);
+        assert!(second.confirm.is_none() && !second.offer_recovery);
+        let extra = second.autosave.clone().unwrap();
+        drop(second);
+        assert!(!extra.exists(), "já está em arquivo: não sobra autosave");
+        drop(first);
+        let again = window(&dir, None);
+        assert_eq!(again.elements.len(), 1);
+        assert!(again.dirty);
+        drop(again);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn two_closed_windows_leave_two_drawings_to_recover() {
+        let dir = tmp_dir();
+        let (mut a, mut b) = (window(&dir, None), window(&dir, None));
+        draw(&mut a);
+        draw(&mut b);
+        draw(&mut b);
+        drop(a);
+        drop(b);
+        let a = window(&dir, None);
+        assert_eq!(a.elements.len(), 1);
+        assert!(a.offer_recovery);
+        // a janela nova, aberta por "Abrir em outra janela", acha o outro
+        let b = window(&dir, None);
+        assert_eq!(b.elements.len(), 2);
+        assert!(!b.offer_recovery);
+        drop((a, b));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn a_new_mcp_key_is_not_undone_by_another_window() {
+        let dir = tmp_dir();
+        let (mut a, mut b) = (window(&dir, None), window(&dir, None));
+        assert_eq!(a.live_token, b.live_token);
+        a.live_new_token();
+        a.write_autosave();
+        a.flush_autosave();
+        b.dark = true;
+        b.write_autosave();
+        b.flush_autosave();
+        let c = window(&dir, None);
+        assert_eq!(c.live_token, a.live_token);
+        assert!(c.dark);
+        b.refresh_live_prefs();
+        assert_eq!(b.live_token, a.live_token);
+        drop((a, b, c));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn a_damaged_autosave_is_copied_before_being_replaced() {
+        let dir = tmp_dir();
+        let saved = dir.join("autosave.excalidraw");
+        std::fs::write(&saved, r#"{"type":"excalidraw","elements":[{"id":"#).unwrap();
+        let mut app = window(&dir, None);
+        draw(&mut app);
+        drop(app);
+        let copy = std::fs::read_to_string(dir.join("autosave-copia.excalidraw")).unwrap();
+        assert!(copy.ends_with(r#""id":"#));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn asking_twice_never_discards_by_itself() {
+        let dir = tmp_dir();
+        let b = drawing(&dir, "b.excalidraw", 3);
+        let mut app = App::empty(egui::Context::default(), None, vec![]);
+        draw(&mut app);
+        for _ in 0..2 {
+            app.new_scene();
+            assert_eq!(app.confirm, Some(Pending::New));
+            app.open_dialog();
+            assert_eq!(app.confirm, Some(Pending::Open));
+            app.open_path(&b);
+            assert_eq!(app.confirm, Some(Pending::OpenPath(b.clone())));
+        }
+        assert_eq!(app.elements.len(), 1);
+        assert!(app.dirty && app.can_undo() && app.dialog.is_none());
+        // a pergunta do arquivo alterado por fora não se perde
+        app.confirm = Some(Pending::Reload);
+        app.new_scene();
+        assert_eq!(app.confirm, Some(Pending::Reload));
+        // descartar para abrir um arquivo que não abre: nada se perde
+        app.run_pending(Pending::OpenPath(dir.join("sumiu.excalidraw")));
+        assert_eq!(app.elements.len(), 1);
+        assert!(app.dirty);
+        app.run_pending(Pending::New);
+        assert!(app.elements.is_empty() && !app.dirty);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn work_done_with_the_open_dialog_showing_is_not_discarded() {
+        let dir = tmp_dir();
+        let b = drawing(&dir, "b.excalidraw", 3);
+        let mut app = App::empty(egui::Context::default(), None, vec![]);
+        draw(&mut app);
+        let pick = |app: &mut App, discard, picked: Option<PathBuf>| {
+            let (tx, rx) = std::sync::mpsc::channel();
+            tx.send(Ok(picked)).unwrap();
+            let kind = DialogKind::Open { discard };
+            app.dialog = Some(DialogTask { kind, rx });
+            app.poll_dialog();
+        };
+        let agreed = Some(scene_signature(&app.elements));
+        // "Descartar" e depois cancelar o diálogo: continua não salvo
+        pick(&mut app, agreed, None);
+        assert!(app.dirty && app.elements.len() == 1);
+        // desenhou mais depois de aceitar descartar: pergunta de novo
+        draw(&mut app);
+        pick(&mut app, agreed, Some(b.clone()));
+        assert_eq!(app.elements.len(), 2);
+        assert_eq!(app.confirm.take(), Some(Pending::OpenPath(b.clone())));
+        let agreed = Some(scene_signature(&app.elements));
+        pick(&mut app, agreed, Some(b));
+        assert_eq!(app.elements.len(), 3);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn a_json_that_is_not_a_drawing_stays_as_it_was() {
+        let dir = tmp_dir();
+        let p = dir.join("package.json");
+        std::fs::write(&p, r#"{"name": "app"}"#).unwrap();
+        let mut app = App::empty(egui::Context::default(), None, vec![]);
+        app.open_path(&p);
+        assert!(app.file_path.is_none() && app.watch.is_none());
+        assert!(app.toast.as_ref().unwrap().0.contains("não é um desenho"));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn saving_the_library_never_loses_what_was_in_the_file() {
+        let dir = tmp_dir();
+        let p = dir.join("biblioteca.excalidrawlib");
+        let broken = r#"{"type":"excalidrawlib","version":2,"libraryItems":[
+            {"id":"ruim","elements":[{"id":"a","type":"rectangle","x":0,"y":0,"strokeWidth":null}]},
+            {"id":"boa","elements":[{"id":"b","type":"ellipse","x":0,"y":0}]}]}"#;
+        std::fs::write(&p, broken).unwrap();
+        let open = || {
+            let mut app = App::empty(egui::Context::default(), None, vec![]);
+            app.library_path = Some(p.clone());
+            app.load_library();
+            app
+        };
+        let ids =
+            |app: &App| -> HashSet<String> { app.library.iter().map(|i| i.id.clone()).collect() };
+        let mut a = open();
+        let mut b = open();
+        assert_eq!(ids(&a), HashSet::from(["boa".to_string()]));
+        assert!(a.toast.is_some());
+        // a primeira gravação guarda o arquivo como estava
+        let add = |app: &mut App| {
+            app.library.insert(0, LibraryItem::new(vec![rect(0.0)]));
+            app.save_library();
+        };
+        add(&mut a);
+        let copy = dir.join("biblioteca-copia.excalidrawlib");
+        assert_eq!(std::fs::read_to_string(&copy).unwrap(), broken);
+        // o item que a outra janela acrescentou continua
+        add(&mut b);
+        assert_eq!(b.library.len(), 3);
+        assert!(ids(&a).is_subset(&ids(&b)));
+        assert_eq!(ids(&open()), ids(&b));
+        // e remover aqui continua removendo
+        b.library.retain(|i| i.id != "boa");
+        b.save_library();
+        assert!(!ids(&open()).contains("boa"));
+        // um arquivo ilegível também ganha cópia
+        std::fs::write(&p, "{").unwrap();
+        let mut c = open();
+        assert!(c.library.is_empty());
+        add(&mut c);
+        let copy = dir.join("biblioteca-copia-2.excalidrawlib");
+        assert_eq!(std::fs::read_to_string(&copy).unwrap(), "{");
         let _ = std::fs::remove_dir_all(&dir);
     }
 

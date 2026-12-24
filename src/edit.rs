@@ -92,6 +92,29 @@ pub fn write_private(path: &Path, data: &[u8]) -> Result<(), String> {
     write_with(path, data, true)
 }
 
+/// Guarda uma cópia de `path` ao lado (`nome-copia.ext`, `nome-copia-2.ext`...),
+/// sem tocar nas que já existem, e devolve onde ela ficou.
+pub fn keep_copy(path: &Path) -> Result<PathBuf, String> {
+    let err = |e: std::io::Error| format!("{}: {e}", path.display());
+    let data = std::fs::read(path).map_err(err)?;
+    let part = |s: Option<&std::ffi::OsStr>| s.unwrap_or_default().to_string_lossy().into_owned();
+    let (stem, ext) = (part(path.file_stem()), part(path.extension()));
+    for n in 1..1000 {
+        let copy = path.with_file_name(match n {
+            1 => format!("{stem}-copia.{ext}"),
+            _ => format!("{stem}-copia-{n}.{ext}"),
+        });
+        // a mesma cópia já guardada antes serve
+        if std::fs::read(&copy).is_ok_and(|old| old == data) {
+            return Ok(copy);
+        }
+        if !copy.exists() {
+            return write_private(&copy, &data).map(|()| copy);
+        }
+    }
+    Err(format!("{}: cópias demais", path.display()))
+}
+
 fn write_with(path: &Path, data: &[u8], private: bool) -> Result<(), String> {
     let err = |e: std::io::Error| format!("{}: {e}", path.display());
     let target = std::fs::canonicalize(path).unwrap_or_else(|_| path.to_path_buf());
