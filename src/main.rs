@@ -31,6 +31,7 @@ mod model;
 mod note;
 mod render;
 mod rough;
+mod session;
 mod snap;
 mod tikz;
 mod ui;
@@ -64,7 +65,7 @@ impl eframe::App for RustDraw {
     }
 
     fn on_exit(&mut self, _gl: Option<&eframe::glow::Context>) {
-        self.app.flush_autosave();
+        self.app.close();
     }
 }
 

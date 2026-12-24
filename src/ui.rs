@@ -1068,7 +1068,7 @@ fn menu(app: &mut App, ctx: &egui::Context) {
                 if item(ui, Some(Icon::Delete), "Limpar o canvas", "Ctrl+Delete")
                     && !app.elements.is_empty()
                 {
-                    app.confirm = Some(Pending::Clear);
+                    app.ask(Pending::Clear);
                 }
                 if item(ui, Some(Icon::GoTo), "Ir para posição…", "Alt+G") {
                     app.toggle_goto(app.canvas_rect());
@@ -1951,8 +1951,33 @@ fn help_window(app: &mut App, ctx: &egui::Context) {
     app.show_help = open && app.show_help;
 }
 
+/// Ao abrir: outra janela foi fechada com um desenho que não foi salvo.
+fn recovery_window(app: &mut App, ctx: &egui::Context) {
+    egui::Window::new("Outro desenho não salvo")
+        .collapsible(false)
+        .resizable(false)
+        .anchor(Align2::CENTER_CENTER, vec2(0.0, 0.0))
+        .show(ctx, |ui| {
+            ui.label("Outra janela do RustDraw foi fechada com alterações não salvas.");
+            ui.label("Se deixar para depois, o desenho continua guardado.");
+            ui.add_space(8.0);
+            ui.horizontal(|ui| {
+                if ui.button("Abrir em outra janela").clicked() {
+                    app.recover_in_new_window();
+                }
+                if ui.button("Agora não").clicked() {
+                    app.offer_recovery = false;
+                }
+            });
+        });
+}
+
 fn confirm_window(app: &mut App, ctx: &egui::Context) {
     let Some(pending) = app.confirm.clone() else {
+        // uma pergunta de cada vez
+        if app.offer_recovery {
+            recovery_window(app, ctx);
+        }
         return;
     };
     if pending == Pending::ClearLibrary {
@@ -2052,7 +2077,6 @@ fn confirm_window(app: &mut App, ctx: &egui::Context) {
                     app.save_then(Some(pending.clone()));
                 }
                 if ui.button("Descartar").clicked() {
-                    app.dirty = false;
                     app.confirm = None;
                     app.run_pending(pending);
                 }
@@ -2972,7 +2996,7 @@ fn library_panel(app: &mut App, ctx: &egui::Context, view: Rect) {
                                 app.export_library_dialog();
                             }
                             if ui.small_button(remove).clicked() {
-                                app.confirm = Some(Pending::ClearLibrary);
+                                app.ask(Pending::ClearLibrary);
                             }
                         });
                     });
